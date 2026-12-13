@@ -10,7 +10,7 @@
 |---|---|
 | `install-BlueKeyAudio.bat` | 一键部署：拷文件 + 检查 PawnIO 驱动 + 注册开机自启 + 立即启动 |
 | `uninstall-BlueKeyAudio.bat` | 一键卸载：停进程 + 删任务 + 删 Run 项 + 删目录 |
-| `BlueKeyAudio.ps1` | 核心脚本（105433 字节，含检测 + 音频切换 + OSD 屏显） |
+| `BlueKeyAudio.ps1` | 核心脚本（110088 字节：蓝键切音频 + 上一页/下一页→浏览器后退/前进 + OSD 屏显） |
 | `payload/LpcIO-0.2.11.bin.b64` | EC 模块（18076 字节）的 base64 形式。**仓库里没有原始 `.bin`**——二进制经文本通道传会被损坏，所以改存 base64，安装 bat 会用 `certutil -decode` 还原成字节完全一致的 `.bin`（MD5 `05f0aec0…`），还原后脚本照常校验哈希 |
 
 > 拿到 `.bin` 的老版本包可以直接用；从 GitHub 克隆的包里没有 `.bin`，安装时自动解码，不需要你手动处理。
@@ -38,6 +38,11 @@ install-BlueKeyAudio.bat
 3. 双击 `install-BlueKeyAudio.bat`（会自动请求管理员权限）。
 4. 按蓝键测试，屏幕下方应弹出设备名并循环切换。
 
+## 扩展键：上一页 / 下一页 → 浏览器后退 / 前进
+
+除蓝键切音频外，本脚本也接管了键盘上的「上一页 / 下一页」印刷键 —— 它们和蓝键一样是没有扫描码的 EC 矩阵键
+（坐标 上一页=(6,11)、下一页=(7,11)），按下后映射为浏览器后退 / 前进（`VK_BROWSER_BACK`/`VK_BROWSER_FORWARD`），
+效果与鼠标侧键一致。无需额外配置，脚本部署后即生效。
 ## 换机后一定要先做的验证
 
 ```powershell
