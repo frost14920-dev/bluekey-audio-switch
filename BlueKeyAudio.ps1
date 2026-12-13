@@ -6,7 +6,9 @@
     通过 PawnIO + LpcIO 模块只读采样 EC 键盘矩阵 (5,10)，完整识别一次蓝键按下后，
     用 Core Audio（IPolicyConfig）把默认播放设备切到"下一个"活动设备（Console/Multimedia/
     Communications 三个 role 一起切，与 Windows 自带切换一致）。
-    不写 EC、不改风扇模式、不关屏、不发送任何按键。
+    同时检测键盘「上一页 / 下一页」扩展键（EC 矩阵 (6,11) / (7,11)，同为无扫描码矩阵键），
+    映射为浏览器后退 / 前进（VK_BROWSER_BACK / VK_BROWSER_FORWARD），效果与鼠标侧键一致。
+    不写 EC、不改风扇模式、不关屏。
     需要管理员权限、PawnIOLib 2.0.0（哈希固定）和同目录 LpcIO-0.2.11.bin。
 .PARAMETER Check
     只检查环境（PawnIO + 模块哈希），不接触键盘采样。
@@ -93,6 +95,11 @@ $ISA_MUTEX      = 'Global\Access_ISABUS.HTP.Method'
 $ENTRY          = @(0x87, 0x01, 0x55, 0xAA)
 $IDENTITY       = @(0, 4, 0)
 $KEY_COORD      = @(5, 10)
+# 扩展键：键盘上的「上一页 / 下一页」印刷键，同蓝键一样只存在于 EC 键盘矩阵、无 i8042 扫描码。
+# 2026-12-13 -SampleOnce/-TraceKey 实测坐标：上一页=(6,11)、下一页=(7,11)。
+# 动作：上一页 -> VK_BROWSER_BACK(0xA6) 全局后退；下一页 -> VK_BROWSER_FORWARD(0xA7) 全局前进。
+$KEY_FWD_BACK   = @{ Back = @(6, 11); Forward = @(7, 11) }
+# 扩展键冷却与蓝键共用一套去抖/冷却参数（见下 SWITCH_COOLDOWN_S / MIN_HOLD_FRAMES）。
 # 误触发抑制：两次切换的最小间隔（秒）；目标坐标需连续观测的帧数（按住时长）
 $SWITCH_COOLDOWN_S = 0.2
 $MIN_HOLD_FRAMES   = 2
@@ -819,6 +826,29 @@ public static class BlueKeyAudioNative {
         LastTotal = list.Count;
         string skipNote = skipped.Count > 0 ? ("  跳过" + skipped.Count + "：" + string.Join("；", skipped.ToArray())) : "";
         return string.Format("{0} -> {1}  [{2}/{3}] roles={4}{5}", fromName, toName, next + 1, list.Count, applied, skipNote);
+    }
+}
+
+// ---------------- 扩展键动作：VK_BROWSER_BACK/FORWARD 注入 ----------------
+// 键盘上的「上一页 / 下一页」没有扫描码，只能靠读 EC 矩阵在用户态识别；识别到后用
+// keybd_event 注入浏览器后退/前进的虚拟键，走 Windows 正常的 WM_APPCOMMAND 合成流程，
+// 效果与鼠标侧键一致（资源管理器、多数浏览器、部分看图软件都会响应）。
+public static class BlueKeyKeys {
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    const uint KEYEVENTF_KEYUP = 0x0002;
+    const byte VK_BROWSER_BACK = 0xA6;
+    const byte VK_BROWSER_FORWARD = 0xA7;
+
+    // 前进/后退是"单发命令"，不必模拟按下持续时长：down+up 连续发即可。
+    public static void Back() {
+        keybd_event(VK_BROWSER_BACK, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_BROWSER_BACK, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
+    public static void Forward() {
+        keybd_event(VK_BROWSER_FORWARD, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_BROWSER_FORWARD, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
     }
 }
 
@@ -1586,12 +1616,12 @@ function Update-Modifier($d, [bool]$fn, [int]$ms, [bool]$contiguous) {
     $d.FnDown = $fn
     $d.FnFrames = if ($fn) { $d.FnFrames + 1 } else { 0 }
 }
-function Feed-Detector($d, [bool]$fn, [int]$row, [int]$col, [int]$timer, [double]$now) {
+function Feed-Detector($d, [bool]$fn, [int]$row, [int]$col, [int]$timer, [double]$now, $target = $KEY_COORD) {
     $ms = [int][math]::Round($now * 1000)
     if ($null -ne $d.Time -and $ms -lt $d.Time) { Reset-Detector $d }
     $contiguous = ($null -ne $d.Time -and ($ms - $d.Time) -ge 30 -and ($ms - $d.Time) -le 360)
     $coord = @($row, $col)
-    if ($fn -or $coord[0] -ne $KEY_COORD[0] -or $coord[1] -ne $KEY_COORD[1] -or $timer -lt 0 -or $timer -gt 255) {
+    if ($fn -or $coord[0] -ne $target[0] -or $coord[1] -ne $target[1] -or $timer -lt 0 -or $timer -gt 255) {
         $coord = $null; $timer = 0
     }
     # 注意：这里**不能**用"坐标消失"当松开判据。
@@ -1642,6 +1672,38 @@ function Test-BluePress($d, $sample, [double]$now) {
         return $true
     }
     return $false
+}
+
+# ---------- 扩展键（上一页/下一页 -> 后退/前进）检测 ----------
+# 与蓝键共用同一套去抖状态机（Feed-Detector），只是目标坐标不同、动作不同。
+# 用一个独立的状态机实例和独立冷却，避免任何坐标锁存/冷却与蓝键互相干扰。
+$script:LastExtraFireAt = -999.0
+function New-ExtraCtx {
+    return @{ Back = (New-Detector); Forward = (New-Detector) }
+}
+# 返回 @('Back'|'Forward'|$null)：识别到哪个扩展键按下。
+# Back=(6,11) 上一页  Forward=(7,11) 下一页。缺省目标作扩展座标外部校验用。
+function Test-ExtraKey($ctx, $sample, [double]$now) {
+    if (($now - $script:LastExtraFireAt) -lt $SWITCH_COOLDOWN_S) { return $null }
+    if ($sample.fn) { $ctx.Back.QuietUntil = $now + 0.36; $ctx.Forward.QuietUntil = $now + 0.36 }
+    else { foreach ($k in @('Back', 'Forward')) { if ($now -lt $ctx.$k.QuietUntil) { Reset-Detector $ctx.$k } } }
+    $hitBack = Feed-Detector $ctx.Back $sample.fn $sample.row $sample.col $sample.timer $now $KEY_FWD_BACK.Back
+    $hitFwd  = Feed-Detector $ctx.Forward $sample.fn $sample.row $sample.col $sample.timer $now $KEY_FWD_BACK.Forward
+    $res = $null
+    if ($hitBack -and -not $sample.fn -and $now -ge $ctx.Back.QuietUntil) { $res = 'Back' }
+    elseif ($hitFwd -and -not $sample.fn -and $now -ge $ctx.Forward.QuietUntil) { $res = 'Forward' }
+    if ($null -ne $res) { $script:LastExtraFireAt = $now }
+    return $res
+}
+function Send-BrowserNav([string]$which) {
+    try {
+        if ($which -eq 'Back') { [BlueKeyKeys]::Back() } else { [BlueKeyKeys]::Forward() }
+        Write-Log ("扩展键触发: {0} -> 浏览器{1}" -f $which, $(if ($which -eq 'Back') { '后退' } else { '前进' }))
+        return $true
+    } catch {
+        Write-Log ("ERROR: 发送{0}失败 -> {1}" -f $which, $_.Exception.Message)
+        return $false
+    }
 }
 
 # ---------- 动作：循环切换音频输出 ----------
@@ -1881,6 +1943,8 @@ function Invoke-SampleOnce {
             if ($code -eq 0) {
                 Write-Host ("EC 原始采样(C#): Fn={0} row={1} col={2} timer={3}" -f [bool]$f, $r, $c, $tm)
                 Write-Host ("蓝键矩阵目标 (5,10): {0}" -f (($r -eq 5 -and $c -eq 10) -as [string]))
+                Write-Host ("扩展键  上一页(6,11): {0}   下一页(7,11): {1}" -f `
+                    (($r -eq 6 -and $c -eq 11) -as [string]), (($r -eq 7 -and $c -eq 11) -as [string]))
             } elseif ($code -eq 1) {
                 Write-Host 'EC 采样不稳定(C#)（双读不一致），未取值'
             } else {
@@ -1900,6 +1964,8 @@ function Invoke-SampleOnce {
             else {
                 Write-Host ("EC 原始采样: Fn={0} row={1} col={2} timer={3}" -f $sample.fn, $sample.row, $sample.col, $sample.timer)
                 Write-Host ("蓝键矩阵目标 (5,10): {0}" -f (($sample.row -eq 5 -and $sample.col -eq 10) -as [string]))
+                Write-Host ("扩展键  上一页(6,11): {0}   下一页(7,11): {1}" -f `
+                    (($sample.row -eq 6 -and $sample.col -eq 11) -as [string]), (($sample.row -eq 7 -and $sample.col -eq 11) -as [string]))
             }
         } finally {
             if ($null -ne $guard) {
@@ -1941,6 +2007,7 @@ function Start-Monitor([bool]$watchOnly = $false, [int]$limitSeconds = 0) {
         throw
     }
     $detector = New-Detector
+    $extraCtx = New-ExtraCtx
     $next = Now
     $lastError = 0.0
     $started = Now
@@ -2073,6 +2140,7 @@ function Start-Monitor([bool]$watchOnly = $false, [int]$limitSeconds = 0) {
             }
             $detector.MissFrames = 0
             $hit = Test-BluePress $detector $sample $now
+            $extra = Test-ExtraKey $extraCtx $sample $now
             if ($null -ne $traceW) {
                 try {
                     # 注意：这里必须先拼好整行再 WriteLine。
@@ -2097,6 +2165,14 @@ function Start-Monitor([bool]$watchOnly = $false, [int]$limitSeconds = 0) {
                     # 第二发的 hold 会很大（键还按着），日志里一眼能看出来。
                     Write-Log ("按键触发: timer={0} hold={1} 帧" -f $sample.timer, $detector.HoldFrames)
                     [void](Switch-AudioOutput)
+                }
+            }
+            elseif ($null -ne $extra) {
+                if ($watchOnly) {
+                    Write-Host ("[{0}] 检测到扩展键 {1} 按下 (row={2} col={3})" -f `
+                        (Get-Date -Format 'HH:mm:ss'), $extra, $sample.row, $sample.col)
+                } else {
+                    [void](Send-BrowserNav $extra)
                 }
             }
         }
